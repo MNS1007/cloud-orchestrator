@@ -6,15 +6,11 @@ You describe what you want in plain English. The agents turn that into a Google 
 
 The write-up is on [Medium](https://medium.com/@swapnita1205/from-cloud-confusion-to-just-ask-how-we-built-ai-agents-that-actually-understand-your-google-a8d0f2c88597). The hackathon page is on [Devpost](https://devpost.com/software/cloud-orchestrator).
 
-**Demo video:** link coming soon.
-
-The agents call **gemini-3.5-flash-lite** on Vertex AI. The Medium article was written when the model was Gemini 2.5 Flash. That model was shut down, so this repo uses the replacement.
-
 Login, APIs, and the service-account key are in [SETUP.md](SETUP.md). Deploying is in [DEPLOYMENT.md](DEPLOYMENT.md).
 
 ## Try it
 
-From this folder (the git repo, named `cloud-orchestrator`):
+Do the login and key steps in [SETUP.md](SETUP.md) first. Then, from this folder (the git repo, named `cloud-orchestrator`):
 
 ```powershell
 copy .env.example .env
@@ -37,17 +33,22 @@ That screen plans and draws. It does not create the mailbox, the database, or th
 
 ## How it is built
 
-Three agents pass the work along. This is the layout from the [Medium article](https://medium.com/@swapnita1205/from-cloud-confusion-to-just-ask-how-we-built-ai-agents-that-actually-understand-your-google-a8d0f2c88597).
+This was built for the [Google Agent Development Kit (ADK) Hackathon](https://devpost.com/software/cloud-orchestrator). The demo video is here: https://www.youtube.com/watch?v=DC2GKJoG0vY
+
+ADK is Google's toolkit for an app made of several AI helpers. One helper can hand a task to another. That is what lets a sentence go from the planner to the guard to the worker.
+
+The pieces are Python, ADK, Gemini, and Google Cloud. The hackathon used Gemini 2.5 Flash. That model was shut down, so this repo calls **gemini-3.5-flash-lite** on Vertex AI.
+
+You talk to the planner. It reads a list of what it can do, asks Gemini for the steps, and asks the guard to check quota and budget. The worker hub then hands the work to the GKE agent, the Vertex AI agent, or the other service tools.
 
 ```mermaid
 flowchart TD
-  you[You, in plain English] --> planner[Planner]
-  planner --> guard[Guard]
-  guard --> worker[Worker hub]
-  worker --> infra[Infrastructure]
-  worker --> data[Data and ML]
-  worker --> devops[DevOps]
-  worker --> ops[Operations]
+  you[You] --> planner[Planner]
+  planner --> guard[Guard: quota and budget]
+  planner --> worker[Worker hub]
+  worker --> gke[GKE]
+  worker --> vertex[Vertex AI]
+  worker --> other[Other services]
 ```
 
 | Agent | What you open in the UI | What it does |
