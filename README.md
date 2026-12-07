@@ -1,52 +1,83 @@
-# Cloud Orchestrator - A Quick Guide on How to Add New Agents
+# Cloud Orchestrator
 
-A powerful cloud operations automation platform that uses AI agents to plan and execute cloud operations .
+**Last updated:** December 6, 2026
 
-## Prerequisites
+You describe what you want in plain English. The agents turn that into a Google Cloud plan, check that the plan is safe to run, and can carry pieces of it out.
 
-- Google Cloud SDK
-- A Google Cloud project with billing enabled
-- Required Google Cloud APIs enabled:
-  - Vertex AI API
-  - Cloud Resource Manager API
-  - IAM API
+The write-up is on [Medium](https://medium.com/@swapnita1205/from-cloud-confusion-to-just-ask-how-we-built-ai-agents-that-actually-understand-your-google-a8d0f2c88597). The hackathon page is on [Devpost](https://devpost.com/software/cloud-orchestrator).
 
-## Quick Start
+**Demo video:** link coming soon.
 
-1. **Clone the repository**
-   ```bash
-   git clone <repository-url>
-   cd cloud-orchestrator
-   cd cloud_orchestrator
-   ```
+The agents call **gemini-3.5-flash-lite** on Vertex AI. The Medium article was written when the model was Gemini 2.5 Flash. That model was shut down, so this repo uses the replacement.
 
-2. **Set up Google Cloud credentials**
-   - Place your service account key file (`worker.json`) in the `creds/` directory
-   - The service account should have the following roles:
-     - `roles/aiplatform.user`
-     - `roles/cloudresourcemanager.projectIamAdmin`
-     - `roles/iam.serviceAccountUser`
+Login, APIs, and the service-account key are in [SETUP.md](SETUP.md). Deploying is in [DEPLOYMENT.md](DEPLOYMENT.md).
 
+## Try it
 
+From this folder (the git repo, named `cloud-orchestrator`):
 
-3. **Run the ADK web server**
-   ```bash
-   adk web agents
-   ```
+```powershell
+copy .env.example .env
+adk web cloud_orchestrator/agents
+```
+
+Open http://127.0.0.1:8000/dev-ui/ and choose **planner_agent**. Paste this, and replace the project id with yours:
+
+```text
+I'm new to Google Cloud and I need help setting things up in my project YOUR_PROJECT_ID, in us-central1.
+
+I want a simple events app. Please plan a place to store the files, a mailbox that receives the events, something that listens to that mailbox, a spot to keep the event records, an account the app can use, a safe place for a password, and a page where I can see if it's working. Name everything shifa-demo so I can find it later.
+
+Please don't set up any servers or big clusters. Just show me the plan and the picture of how the pieces connect.
+```
+
+A good run answers in a few seconds with a short plan and a diagram. The diagram is saved in a bucket named `YOUR_PROJECT_ID-dag-images`. The picture link expires after about 15 minutes.
+
+That screen plans and draws. It does not create the mailbox, the database, or the page. Creating those is the worker's job, described below.
+
+## How it is built
+
+Three agents pass the work along. This is the layout from the [Medium article](https://medium.com/@swapnita1205/from-cloud-confusion-to-just-ask-how-we-built-ai-agents-that-actually-understand-your-google-a8d0f2c88597).
+
+```mermaid
+flowchart TD
+  you[You, in plain English] --> planner[Planner]
+  planner --> guard[Guard]
+  guard --> worker[Worker hub]
+  worker --> infra[Infrastructure]
+  worker --> data[Data and ML]
+  worker --> devops[DevOps]
+  worker --> ops[Operations]
+```
+
+| Agent | What you open in the UI | What it does |
+| --- | --- | --- |
+| Planner | `planner_agent` | Reads your sentence, picks the services, orders them, and draws the diagram. Start here. |
+| Guard | `guard_agent` | Checks quota and budget before anything expensive is created. See [PLANNER_GUARD_INTEGRATION.md](cloud_orchestrator/PLANNER_GUARD_INTEGRATION.md). |
+| Worker hub | `worker_hub_agent` | Carries out work. In the local UI it can create a Secret Manager secret and a Monitoring dashboard. |
+| Vertex AI | `vertex_ai_agent` | Training and deployment requests for Vertex AI. |
+| GKE | `gke_worker_agent` | Kubernetes cluster requests. These cost money. Skip them for a first test. |
+
+The planner knows these areas. You do not have to name the products. Talk about files, mailboxes, records, passwords, and pages.
+
+- **Infrastructure:** virtual machines, networks, accounts, file storage, SQL databases
+- **Data and ML:** tables, model training, Spark clusters, document databases, streaming jobs
+- **DevOps:** builds, container storage, rollouts, websites, passwords
+- **Operations:** dashboards, logs, message mailboxes, budgets, quotas
+
+How a sentence becomes that plan is in [SETUP.md](SETUP.md#2-from-a-sentence-to-google-cloud).
 
 ## Project Structure
 
 ```
-cloud-orchestrator/
-├── cloud_orchestrator/
-│   ├── agents/                 # Agent implementations
-│   │   ├── planner_agent/     # Planning agent
-│   ├── tools/                 # Tool implementations
-│   │   ├── gcp_tools/        # service-specific tools
-│   └── capabilities.yaml      
-├── creds/                     # Credentials directory
-│   └── worker.json           # Service account key
-└── requirements.txt          # Python dependencies
+cloud-orchestrator/            # git repo — run commands here
+├── cloud_orchestrator/        # Python package (underscore required)
+│   └── agents/                # planner, guard, and worker agents
+├── creds/worker.json          # your key; not committed
+├── .env                       # your project id; not committed
+├── .env.example
+├── SETUP.md                   # how to log in and run
+└── requirements.txt
 ```
 
 ## Development Guide
@@ -58,6 +89,7 @@ cloud-orchestrator/
 3. Add your agent's capabilities to `capabilities.yaml`
 
 Example agent structure:
+
 ```python
 from google.adk.agents import Agent
 
@@ -77,6 +109,7 @@ class MyAgent(Agent):
 3. Register your tool in the corresponding agent
 
 Example tool structure:
+
 ```python
 from google.adk.tools.function_tool import FunctionTool
 
@@ -99,33 +132,18 @@ class MyTool(FunctionTool):
 
 ### Testing Your Changes
 
-1. Run the ADK web server:
-   ```bash
-   adk web agents
-   ```
+From the `cloud-orchestrator` repo root:
 
-2. Test your agent using the web interface or API:
-   ```bash
-   curl -X POST http://localhost:8000/agents/your_agent/run \
-     -H "Content-Type: application/json" \
-     -d '{"message": "Your test message"}'
-   ```
+```bash
+adk web cloud_orchestrator/agents
+```
 
-## Common Issues and Solutions
+Use the plain-English prompt in [Try it](#try-it). A finished planner reply has a summary, a list of steps, and a diagram link.
 
-1. **Permission Denied Errors**
-   - Verify your service account has the correct roles
-   - Check that the project ID is set correctly (should be "cloud4bp")
-   - Ensure the `worker.json` file is in the correct location
+## Common Issues
 
-2. **Model Access Issues**
-   - The project uses `gemini-2.0-flash` model
-   - Ensure your project has access to Vertex AI API
-   - Check that billing is enabled for your project
+1. **Permission denied.** `GOOGLE_CLOUD_PROJECT` in the repo-root `.env` must be your project. The service account needs Vertex AI User and Storage Admin. The key file is `creds/worker.json`.
 
-3. **Credential Issues**
-   - Verify `worker.json` exists in the `creds/` directory
-   - Check that the service account key is valid and not expired
-   - Ensure the `GOOGLE_APPLICATION_CREDENTIALS` environment variable is set correctly
+2. **Model access.** The agents call `gemini-3.5-flash-lite` on Vertex AI with `GOOGLE_CLOUD_LOCATION=global`. Enable the Vertex AI API and billing on your project. `gemini-2.5-flash` returns 404. Do not switch the code back to it.
 
-
+3. **Credentials.** One `.env` and one `creds/worker.json`, both in the repo root. Sign in with `gcloud auth login` and `gcloud auth application-default login`. Details are in [SETUP.md](SETUP.md).

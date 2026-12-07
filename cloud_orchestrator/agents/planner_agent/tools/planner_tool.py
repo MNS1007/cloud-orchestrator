@@ -2,6 +2,7 @@ import os
 import re
 import ast
 import json
+import sys
 import yaml
 import pathlib
 # import google.generativeai as genai
@@ -9,6 +10,14 @@ from google import genai
 from typing import Dict, List, Any
 from google.adk.tools import FunctionTool
 
+# Repo root is four levels up from this file:
+# tools -> planner_agent -> agents -> cloud_orchestrator -> cloud-orchestrator
+_REPO_ROOT = pathlib.Path(__file__).resolve().parents[4]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+from cloud_orchestrator.load_env import load_repo_env
+
+load_repo_env()
 client = genai.Client()
 
 # Load capabilities catalog
@@ -16,7 +25,7 @@ _CAP_FILE = pathlib.Path(__file__).parents[2] / "capabilities.yaml"
 CAPS = yaml.safe_load(open(_CAP_FILE))
 
 # Utility to call LLM
-def call_llm(prompt: str, model: str = "gemini-2.5-flash") -> str:
+def call_llm(prompt: str, model: str = "gemini-3.5-flash-lite") -> str:
     response = client.models.generate_content(
         model=model,
         contents=prompt,
@@ -71,22 +80,25 @@ Rules:
 2. Use realistic parameter values or None for required fields
 3. Focus on the most essential actions for the user's goal
 4. Keep it simple - 3-5 tool calls max for most requests
+5. Set project_id to "your-gcp-project-id" on every tool call unless the user names a different project.
 
 Example:
 Input: "Set up a real-time analytics pipeline: Pub/Sub → Dataflow → BigQuery"
 Output:
 [
-  {"action": "iam.create_sa", "params": {"project_id": "cloud-hack-462606", "display_name": "Analytics SA"}},
-  {"action": "pubsub.create_topic", "params": {"project_id": "cloud-hack-462606", "topic_id": "events"}},
+  {"action": "iam.create_sa", "params": {"project_id": "your-gcp-project-id", "display_name": "Analytics SA"}},
+  {"action": "pubsub.create_topic", "params": {"project_id": "your-gcp-project-id", "topic_id": "events"}},
   {"action": "dataflow.launch_flex_template", "params": {
-    "project_id": "cloud-hack-462606", "region": "us-central1", "job_name": "stream-processor",
+    "project_id": "your-gcp-project-id", "region": "us-central1", "job_name": "stream-processor",
     "template_path": "gs://dataflow-templates/latest/PubSub_to_BigQuery",
-    "parameters": {"inputTopic": "projects/cloud-hack-462606/topics/events", "outputTable": "cloud-hack-462606:analytics.events"}
+    "parameters": {"inputTopic": "projects/your-gcp-project-id/topics/events", "outputTable": "your-gcp-project-id:analytics.events"}
   }},
-  {"action": "bigquery.create_dataset", "params": {"project_id": "cloud-hack-462606", "dataset_id": "analytics"}},
-  {"action": "bigquery.create_table", "params": {"project_id": "cloud-hack-462606", "dataset_id": "analytics", "table_id": "events", "schema": "event_id:STRING,timestamp:TIMESTAMP,data:STRING"}}
+  {"action": "bigquery.create_dataset", "params": {"project_id": "your-gcp-project-id", "dataset_id": "analytics"}},
+  {"action": "bigquery.create_table", "params": {"project_id": "your-gcp-project-id", "dataset_id": "analytics", "table_id": "events", "schema": "event_id:STRING,timestamp:TIMESTAMP,data:STRING"}}
 ]
 """
+    project_for_plan = os.getenv("GOOGLE_CLOUD_PROJECT") or "your-gcp-project-id"
+    SYSTEM = SYSTEM.replace("your-gcp-project-id", project_for_plan)
     print("🚀🛠️ BUILD TOOL PLAN")
     print("🚀🛠️ Step 1: SYSTEM prompt prepared")
 
@@ -95,7 +107,7 @@ Output:
     print("📨 Step 2: Final prompt sent to model:\n", prompt[:300], "...")  # Show only first 300 chars
 
     # Step 3: Send prompt to Gemini model for response
-    model = "gemini-2.5-flash"
+    model = "gemini-3.5-flash-lite"
     raw = client.models.generate_content(
         model=model,
         contents=prompt,
@@ -242,7 +254,15 @@ def visualize_tool_plan(tool_calls: List[Dict[str, Any]]) -> Dict[str, Any]:
     # --- GCS Config from environment ---
     project_id = os.getenv("GOOGLE_CLOUD_PROJECT")
     location = os.getenv("GOOGLE_CLOUD_LOCATION", "us-central1")
-    bucket_name = "dag-image-bucket"
+    # Gemini runs in the "global" Vertex location. Cloud Storage buckets need a real region.
+    if location == "global":
+        location = "us-central1"
+    if not project_id:
+        return {
+            "message": "GOOGLE_CLOUD_PROJECT is not set. Add it to the .env file in the cloud-orchestrator repo root.",
+            "image_markdown": "",
+        }
+    bucket_name = os.getenv("DAG_BUCKET") or f"{project_id}-dag-images"
 
     if not ensure_gcs_bucket(bucket_name, project_id, location):
         return {

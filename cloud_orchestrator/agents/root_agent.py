@@ -6,7 +6,7 @@ from .auth_agent    import auth_agent
 
 root_agent = Agent(
     name         = "cloud_orchestrator_root",
-    model        = "gemini-2.5-flash",
+    model        = "gemini-3.5-flash-lite",
     global_instruction = (
         "You are the conductor of the Cloud Orchestrator. You handle user requests and route them to the appropriate specialized agents.\n\n"
         "**Routing Logic:**\n"

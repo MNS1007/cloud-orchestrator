@@ -1,12 +1,16 @@
 # Cloud Orchestrator Deployment Guide
 
+**Last updated:** December 6, 2026
+
+Run it on your laptop first. [SETUP.md](SETUP.md) is the login, API, and service-account guide. [README.md](README.md) explains the agents. The model is `gemini-3.5-flash-lite`, and `GOOGLE_CLOUD_LOCATION` must be `global`.
+
 This guide provides multiple options to deploy your Cloud Orchestrator so it's accessible to others without running on your laptop.
 
 ## 🚀 Option 1: Google Cloud Run (Recommended)
 
 ### Prerequisites
 - Google Cloud SDK installed and authenticated
-- Project `cloud4bp` with billing enabled
+- A Google Cloud project with billing enabled. Local setup is in [SETUP.md](SETUP.md). The scripts below read `GOOGLE_CLOUD_PROJECT` from the repo-root `.env`.
 
 ### Quick Deployment
 ```bash
@@ -20,15 +24,15 @@ cd cloud-orchestrator
 ### Manual Deployment
 ```bash
 # Set project
-gcloud config set project cloud4bp
+gcloud config set project YOUR_PROJECT_ID
 
 # Enable APIs
 gcloud services enable run.googleapis.com cloudbuild.googleapis.com
 
 # Build and deploy
-gcloud builds submit --tag gcr.io/cloud4bp/cloud-orchestrator
+gcloud builds submit --tag gcr.io/YOUR_PROJECT_ID/cloud-orchestrator
 gcloud run deploy cloud-orchestrator \
-    --image gcr.io/cloud4bp/cloud-orchestrator \
+    --image gcr.io/YOUR_PROJECT_ID/cloud-orchestrator \
     --platform managed \
     --region us-central1 \
     --allow-unauthenticated \
@@ -78,7 +82,7 @@ automatic_scaling:
   max_instances: 10
 
 env_variables:
-  GOOGLE_CLOUD_PROJECT: "cloud4bp"
+  GOOGLE_CLOUD_PROJECT: "YOUR_PROJECT_ID"
 ```
 
 ### Deploy
@@ -138,14 +142,14 @@ gcloud compute ssh cloud-orchestrator --zone=us-central1-a
 
 ### Environment Variables to Set:
 ```bash
-GOOGLE_CLOUD_PROJECT=cloud4bp
+GOOGLE_CLOUD_PROJECT=YOUR_PROJECT_ID
 GOOGLE_CLOUD_LOCATION=us-central1
 GOOGLE_APPLICATION_CREDENTIALS=/path/to/service-account.json
 ```
 
 ## 🚀 Recommended Workflow
 
-1. **Development**: Use local `adk web agents` for testing
+1. **Development**: From the repo root, `adk web cloud_orchestrator/agents`. See [SETUP.md](SETUP.md).
 2. **Staging**: Deploy to Cloud Run with `--no-allow-unauthenticated`
 3. **Production**: Deploy to Cloud Run with proper authentication
 

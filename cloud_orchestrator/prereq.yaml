@@ -22,6 +22,6 @@ pip install --upgrade google-cloud-aiplatform
 
 TO see if any models exists
 gcloud ai models list \
-  --project=cloud4bp \
+  --project=$PROJECT \
   --region=us-central1 \
   --format="table(name,displayName)"

@@ -11,7 +11,7 @@ from .planner_agent.tools.planner_tool import (
 
 auth_agent = Agent(
     name="cloud_auth_setup",
-    model="gemini-2.5-flash",
+    model="gemini-3.5-flash-lite",
     description="Handles initial Google Cloud authentication and project setup",
     instruction=(
         "You are a Google Cloud authentication and setup assistant. Your job is to guide users through the initial setup process before they can use cloud infrastructure planning.\n\n"

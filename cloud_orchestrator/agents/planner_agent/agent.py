@@ -7,7 +7,7 @@ from .tools.planner_tool import (
 
 direct_agent = Agent(
     name="direct_planner_v1",
-    model="gemini-2.5-flash",
+    model="gemini-3.5-flash-lite",
     description="Direct GCP Planner - prompt → tool calls (simplified for hackathon/demo)",
     instruction=(
         "You are a simplified GCP infrastructure planner for hackathon/demo use.\n\n"
@@ -33,7 +33,7 @@ direct_agent = Agent(
 
 root_agent = Agent(
     name="parent_agent",
-    model="gemini-2.5-flash",
+    model="gemini-3.5-flash-lite",
     global_instruction="You are a helpful AI assistant that can handle both general questions and Google Cloud Platform (GCP) infrastructure tasks. Be friendly, professional, and always try to be helpful.",
     instruction="""You are a versatile AI assistant with two main capabilities:
 

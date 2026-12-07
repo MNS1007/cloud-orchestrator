@@ -4,7 +4,7 @@ from .tools.check import check_budget, check_quota, fetch_budget_list, enable_se
 
 guard_agent = Agent(
     name="guard_agent_v1",
-    model="gemini-2.0-flash",
+    model="gemini-3.5-flash-lite",
     description="Monitors GCP budgets and quota usage for all services before resource allocation.",
     instruction=(
         "You are a GCP budget and quota compliance agent. Your task is to validate whether a user’s GCP infrastructure plan "
@@ -21,4 +21,4 @@ guard_agent = Agent(
     tools=[check_budget, check_quota, fetch_budget_list, enable_service_api],
 )
 
-print(f"✅ Agent '{guard_agent.name}' created using model gemini-2.0-flash")
+print(f"✅ Agent '{guard_agent.name}' created using model gemini-3.5-flash-lite")

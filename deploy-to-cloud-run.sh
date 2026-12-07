@@ -5,10 +5,21 @@
 
 set -e
 
-# Configuration
-PROJECT_ID="cloud4bp"
+# Configuration comes from the repo-root .env, then the environment.
+if [ -f .env ]; then
+  set -a
+  # shellcheck disable=SC1091
+  . ./.env
+  set +a
+fi
+
+PROJECT_ID="${GOOGLE_CLOUD_PROJECT:-}"
 SERVICE_NAME="cloud-orchestrator"
-REGION="us-central1"
+REGION="${GOOGLE_CLOUD_LOCATION:-us-central1}"
+if [ -z "$PROJECT_ID" ]; then
+  echo "Set GOOGLE_CLOUD_PROJECT in .env at the repo root, then run this script from cloud-orchestrator."
+  exit 1
+fi
 IMAGE_NAME="gcr.io/$PROJECT_ID/$SERVICE_NAME"
 
 echo "🚀 Deploying Cloud Orchestrator to Google Cloud Run..."
@@ -46,8 +57,7 @@ gcloud run deploy $SERVICE_NAME \
     --cpu 2 \
     --timeout 3600 \
     --max-instances 10 \
-    --set-env-vars "GOOGLE_CLOUD_PROJECT=$PROJECT_ID" \
-    --set-env-vars "GOOGLE_CLOUD_LOCATION=us-central1"
+    --set-env-vars "GOOGLE_GENAI_USE_VERTEXAI=true,GOOGLE_CLOUD_PROJECT=$PROJECT_ID,GOOGLE_CLOUD_LOCATION=$REGION"
 
 # Get the service URL
 SERVICE_URL=$(gcloud run services describe $SERVICE_NAME --region=$REGION --format="value(status.url)")

@@ -4,7 +4,7 @@ from .tools import vertex
 
 root_agent = Agent(
     name = "vertex_agent",
-    model = "gemini-2.5-flash",
+    model = "gemini-3.5-flash-lite",
     description=(
         "A specialized agent for Google Vertex AI lifecycle tasks. "
         "It can launch custom-training jobs, deploy models to online endpoints, "

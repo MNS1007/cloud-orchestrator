@@ -1,5 +1,9 @@
 # Planner-Guard Agent Integration
 
+**Last updated:** December 6, 2026
+
+The planner (`planner_agent`) writes the plan. The guard (`guard_agent`) checks quota before that plan is treated as safe to run. Both use `gemini-3.5-flash-lite`. How to start the app is in [SETUP.md](../SETUP.md). The plain-English overview is in [README.md](../README.md).
+
 This document describes the integration between the **Planner Agent** and **Guard Agent** to provide quota checking capabilities before infrastructure planning.
 
 ## Overview
