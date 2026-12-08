@@ -7,8 +7,9 @@ import yaml
 import pathlib
 # import google.generativeai as genai
 from google import genai
-from typing import Dict, List, Any
+from typing import Dict, List, Any, Optional
 from google.adk.tools import FunctionTool
+from google.adk.tools.tool_context import ToolContext
 
 # Repo root is four levels up from this file:
 # tools -> planner_agent -> agents -> cloud_orchestrator -> cloud-orchestrator
@@ -40,103 +41,456 @@ import re
 # ✅ Shared state variable
 tool_calls: List[Dict[str, Any]] = []
 
+# Actions the Worker Hub can actually create. Everything else is dropped from plans.
+_IMPLEMENTED_ACTIONS = {
+    "storage.create_bucket",
+    "storage.upload_blob",
+    "pubsub.create_topic",
+    "pubsub.create_subscription",
+    "iam.create_sa",
+    "iam.grant_role",
+    "bigquery.create_dataset",
+    "bigquery.create_table",
+    "firestore.create_db",
+    "secretmanager.create_secret",
+    "secretmanager.add_version",
+    "cloudmonitoring.create_dashboard",
+    "cloudmonitoring.create_alert",
+    "compute.create_vm",
+    "dataflow.launch_flex_template",
+    "cloudsql.create_instance",
+    "gke.create_cluster",
+    "gke.helm_install",
+    "vertex.train_custom",
+    "vertex.deploy_endpoint",
+    "artifactregistry.create_repo",
+    "cloudbuild.build_docker",
+}
+
+
+def _strip_field_label(value: str) -> str:
+    """Drop accidental labels the model copies into values, e.g. 'Secret: x'."""
+    text = (value or "").strip()
+    for prefix in (
+        "secret value:",
+        "secret:",
+        "password:",
+        "prefix:",
+        "name prefix:",
+        "region:",
+        "project id:",
+        "project:",
+    ):
+        if text.lower().startswith(prefix):
+            return text[len(prefix) :].strip()
+    return text
+
+
+def _canonicalize_params(action: str, params: Dict[str, Any]) -> Dict[str, Any]:
+    """Force planner params onto the worker's expected keys."""
+    p = dict(params or {})
+    if action == "pubsub.create_topic":
+        p["topic_id"] = (
+            p.get("topic_id") or p.get("topic_name") or p.get("topic") or p.get("name") or ""
+        )
+        p.pop("topic_name", None)
+    elif action == "pubsub.create_subscription":
+        p["topic_id"] = p.get("topic_id") or p.get("topic_name") or p.get("topic") or ""
+        p["subscription_id"] = (
+            p.get("subscription_id")
+            or p.get("subscription_name")
+            or p.get("subscription")
+            or p.get("name")
+            or ""
+        )
+    elif action == "firestore.create_db":
+        p["database_id"] = (
+            p.get("database_id") or p.get("db_name") or p.get("database") or p.get("name") or ""
+        )
+        if p.get("location") and not p.get("location_id"):
+            p["location_id"] = p["location"]
+    elif action == "secretmanager.create_secret":
+        p["secret_id"] = (
+            p.get("secret_id") or p.get("secret_name") or p.get("name") or ""
+        )
+        raw = p.get("data") or p.get("payload") or p.get("value") or ""
+        p["data"] = _strip_field_label(str(raw)) if raw else ""
+    elif action == "iam.create_sa":
+        p["account_id"] = (
+            p.get("account_id") or p.get("service_account_id") or p.get("sa_id") or ""
+        )
+        if not p.get("display_name"):
+            p["display_name"] = p.get("account_id") or p.get("name") or "App Service Account"
+    elif action == "cloudmonitoring.create_dashboard":
+        p["dashboard_display_name"] = (
+            p.get("dashboard_display_name")
+            or p.get("display_name")
+            or p.get("dashboard_name")
+            or p.get("dashboard_id")
+            or p.get("name")
+            or "Status Dashboard"
+        )
+    elif action == "storage.create_bucket":
+        p["bucket_name"] = p.get("bucket_name") or p.get("bucket") or p.get("name") or ""
+        p["location"] = p.get("location") or p.get("region") or "us-central1"
+    return p
+
+
+def _goal_gaps(user_text: str, calls: List[Dict[str, Any]]) -> List[str]:
+    """Return human-readable gaps if the plan under-covers a full app setup."""
+    text = (user_text or "").lower()
+    actions = {(c or {}).get("action") for c in calls or []}
+    gaps: List[str] = []
+    wants_setup = any(
+        w in text
+        for w in ("set up", "setup", "create", "provision", "build", "set the rest")
+    )
+    if not wants_setup:
+        return gaps
+    if any(w in text for w in ("photo", "upload", "file", "image", "bucket")):
+        if "storage.create_bucket" not in actions:
+            gaps.append("storage bucket for photos/files")
+    if any(w in text for w in ("message", "mailbox", "notify", "pubsub", "topic")):
+        if "pubsub.create_topic" not in actions:
+            gaps.append("pubsub topic for messages")
+    if any(w in text for w in ("live list", "missing", "firestore", "database", "records")):
+        if "firestore.create_db" not in actions:
+            gaps.append("firestore database for the live list")
+    if any(w in text for w in ("archive", "old finds", "history")):
+        # archive can be a second bucket — only flag if zero buckets
+        buckets = [
+            c for c in calls or [] if (c or {}).get("action") == "storage.create_bucket"
+        ]
+        if len(buckets) < 2 and "archive" in text:
+            gaps.append("second storage bucket (or dataset) for archives")
+    if any(w in text for w in ("account", "service account", "its own account")):
+        if "iam.create_sa" not in actions:
+            gaps.append("service account for the app")
+    if any(w in text for w in ("password", "secret", "hidden")):
+        if "secretmanager.create_secret" not in actions:
+            gaps.append("secret manager secret for the password")
+    if any(w in text for w in ("status", "working", "dashboard", "monitor", "page so")):
+        if "cloudmonitoring.create_dashboard" not in actions:
+            gaps.append("monitoring dashboard status page")
+    return gaps
+
+
+def _merge_user_context(prompt: str, tool_context: Optional[ToolContext]) -> str:
+    """Keep the original ask + later answers as plain conversation for Gemini."""
+    latest = (prompt or "").strip()
+    if tool_context is None:
+        return latest
+
+    original = (tool_context.state.get("original_user_request") or "").strip()
+    prior_answers = list(tool_context.state.get("user_answers") or [])
+    env_project = os.getenv("GOOGLE_CLOUD_PROJECT") or ""
+
+    if not original:
+        tool_context.state["original_user_request"] = latest
+        tool_context.state["user_answers"] = []
+        if env_project:
+            return (
+                f"{latest}\n\n(Default Google Cloud project from environment: "
+                f"{env_project} — use this unless the user named a different one.)"
+            )
+        return latest
+
+    answer = latest
+    if original and original in latest and latest != original:
+        idx = latest.find(original)
+        tail = latest[idx + len(original) :].strip(" \n,.-")
+        if tail:
+            answer = tail
+    if answer and answer != original and answer not in prior_answers:
+        if not answer.startswith(original[:80]):
+            prior_answers.append(answer)
+            tool_context.state["user_answers"] = prior_answers
+
+    parts = [f"Original request:\n{original}"]
+    if prior_answers:
+        parts.append(
+            "User answers so far (treat these as already known — do not re-ask):\n"
+            + "\n".join(f"- {a}" for a in prior_answers)
+        )
+    if env_project:
+        parts.append(
+            f"Default Google Cloud project from environment: {env_project} "
+            "(use this unless the user named a different one)."
+        )
+    parts.append(
+        "Read the conversation naturally. Use every detail already given. "
+        "Only ask for what is still genuinely missing."
+    )
+    return "\n\n".join(parts)
+
+
+def _parse_plan_or_questions(raw: str) -> Any:
+    """Parse a model reply into a plan/clarification dict or a tool-call list."""
+    text = (raw or "").strip()
+    text = re.sub(r"^```(?:json|python)?\s*", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s*```$", "", text).strip()
+    text = re.sub(r"^(output|response)\s*:\s*", "", text, flags=re.IGNORECASE).strip()
+
+    # Prefer dict when the model returned clarification or {create_resources, tool_calls}.
+    if "needs_clarification" in text or "tool_calls" in text:
+        matchers = (r"(\{.*\})", r"(\[.*\])")
+    else:
+        matchers = (r"(\[.*\])", r"(\{.*\})")
+
+    for matcher in matchers:
+        m = re.search(matcher, text, flags=re.DOTALL)
+        if not m:
+            continue
+        blob = m.group(1)
+        for loader in (ast.literal_eval, json.loads):
+            try:
+                return loader(blob)
+            except Exception:
+                continue
+    for loader in (ast.literal_eval, json.loads):
+        try:
+            return loader(text)
+        except Exception:
+            continue
+    raise ValueError(f"Could not parse planner reply: {text[:400]}")
+
+
 @FunctionTool
-def build_tool_plan(prompt: str) -> Dict[str, Any]:
+def build_tool_plan(prompt: str, tool_context: Optional[ToolContext] = None) -> Dict[str, Any]:
     """
-    Direct approach: Convert user prompt to ordered list of tool calls.
-    Input: free-form user request
-    Output: {"tool_calls": [{"action": "...", "params": {...}}, ...]}
+    Use Gemini NLP to turn a free-form user request into either clarifying
+    questions or an ordered list of GCP tool calls.
+    Saves the list on the session so the guard and worker hub can read it.
     """
 
-    # Step 1: Define system instruction prompt to guide the model's behavior
-    SYSTEM = """
-You are a GCP orchestration planner. Convert user requests into ordered tool calls.
-Respond ONLY with a Python list of tool-call dictionaries in execution order.
+    env_project = os.getenv("GOOGLE_CLOUD_PROJECT") or ""
+    SYSTEM = f"""
+You are a GCP orchestration planner. Understand the user in natural language.
+Map everyday goals (photos, messages, live lists, passwords, status pages)
+onto Google Cloud resources yourself. Do not invent rigid keyword rules —
+read the conversation and decide.
 
-Available GCP services and their primary actions:
-- Compute Engine: compute.create_vm, compute.delete_vm
-- BigQuery: bigquery.create_dataset, bigquery.create_table
-- Pub/Sub: pubsub.create_topic, pubsub.create_subscription
-- Dataflow: dataflow.launch_flex_template, dataflow.monitor_job
-- IAM: iam.create_sa, iam.grant_role
-- Cloud Run: cloudrun.deploy_service, cloudrun.update_env
-- VPC: vpc.manage_vpc_network, vpc.check_network_subnets
-- Dataproc: dataproc.create_cluster, dataproc.run_pyspark
-- Firestore: firestore.create_db, firestore.seed_docs
-- Cloud Storage: storage.create_bucket, storage.upload_blob
-- Cloud SQL: cloudsql.create_instance, cloudsql.import_sql
-- Cloud Logging: logging.create_sink, logging.list_sinks
-- Cloud Build: cloudbuild.build_docker, cloudbuild.clone_repo_zip
-- Artifact Registry: artifactregistry.create_repo, artifactregistry.push_image
-- Vertex AI: vertex.train_custom, vertex.deploy_endpoint
-- GKE Autopilot: gke.create_cluster, gke.helm_install
-- Cloud Monitoring: cloudmonitoring.create_dashboard, cloudmonitoring.create_alert
-- Cloud Deploy: clouddeploy.promote_release, clouddeploy.watch_rollout
-- Secret Manager: secretmanager.create_secret, secretmanager.add_version
-- Cloud Functions: cloudfunctions.deploy, cloudfunctions.update
+If anything important is still missing, respond ONLY with a Python dict:
+{{"needs_clarification": True, "questions": ["question 1", "question 2"], "create_resources": null}}
 
-Rules:
-1. Order matters - dependencies first (e.g., IAM before services, VPC before Compute Engine)
-2. Use realistic parameter values or None for required fields
-3. Focus on the most essential actions for the user's goal
-4. Keep it simple - 3-5 tool calls max for most requests
-5. Set project_id to "your-gcp-project-id" on every tool call unless the user names a different project.
+Ask every missing question in that one list. Do not re-ask anything already
+answered in the USER message. Do not ask confirmatory yes/no for values they
+already gave.
 
-Example:
-Input: "Set up a real-time analytics pipeline: Pub/Sub → Dataflow → BigQuery"
-Output:
-[
-  {"action": "iam.create_sa", "params": {"project_id": "your-gcp-project-id", "display_name": "Analytics SA"}},
-  {"action": "pubsub.create_topic", "params": {"project_id": "your-gcp-project-id", "topic_id": "events"}},
-  {"action": "dataflow.launch_flex_template", "params": {
-    "project_id": "your-gcp-project-id", "region": "us-central1", "job_name": "stream-processor",
-    "template_path": "gs://dataflow-templates/latest/PubSub_to_BigQuery",
-    "parameters": {"inputTopic": "projects/your-gcp-project-id/topics/events", "outputTable": "your-gcp-project-id:analytics.events"}
-  }},
-  {"action": "bigquery.create_dataset", "params": {"project_id": "your-gcp-project-id", "dataset_id": "analytics"}},
-  {"action": "bigquery.create_table", "params": {"project_id": "your-gcp-project-id", "dataset_id": "analytics", "table_id": "events", "schema": "event_id:STRING,timestamp:TIMESTAMP,data:STRING"}}
-]
+Typical gaps (ask only when absent):
+- Google Cloud project id — if env default is "{env_project or "none"}" and
+  they did not name another project, USE that default and do not ask
+- Region for regional resources
+- Names or a short shared name prefix
+- Secret/password value when Secret Manager is needed
+- Create now vs plan/diagram only — if they clearly asked you to set things
+  up / create / provision, set create_resources true and do not ask again;
+  if they clearly want plan/diagram only, set create_resources false
+- Explicit yes before any VM, GKE cluster, or Cloud SQL instance
+
+If you have enough detail, respond ONLY with a Python dict:
+{{
+  "create_resources": true or false,
+  "tool_calls": [ {{"action": "...", "params": {{...}}}}, ... ]
+}}
+No markdown fences. No commentary. Only the clarification dict or the plan dict.
+
+Use ONLY these actions (never plan Cloud Run, Cloud Functions, VPC, Dataproc,
+or Cloud Deploy):
+- storage.create_bucket, storage.upload_blob
+- pubsub.create_topic, pubsub.create_subscription
+- iam.create_sa, iam.grant_role
+- bigquery.create_dataset, bigquery.create_table
+- firestore.create_db
+- secretmanager.create_secret, secretmanager.add_version
+- cloudmonitoring.create_dashboard, cloudmonitoring.create_alert
+- compute.create_vm (only with explicit user yes)
+- dataflow.launch_flex_template
+- cloudsql.create_instance (only with explicit user yes)
+- gke.create_cluster, gke.helm_install (only with explicit user yes)
+- vertex.train_custom, vertex.deploy_endpoint
+- artifactregistry.create_repo
+- cloudbuild.build_docker
+
+For a status page without servers/clusters, use cloudmonitoring.create_dashboard.
+Never plan Cloud Run unless the user explicitly asked for a web service/server.
+
+Exact param keys (do not invent aliases):
+- storage.create_bucket: project_id, bucket_name, location
+- pubsub.create_topic: project_id, topic_id
+- pubsub.create_subscription: project_id, topic_id, subscription_id
+- firestore.create_db: project_id, database_id, location
+- iam.create_sa: project_id, account_id, display_name
+- secretmanager.create_secret: project_id, secret_id, data
+- cloudmonitoring.create_dashboard: project_id, dashboard_display_name, region
+
+Rules for tool_calls:
+1. Order matters — dependencies first
+2. Use values the user provided; do not invent passwords or project ids
+3. When they ask to set up a full app, cover EVERY goal:
+   photos → storage bucket(s); messages → pubsub topic (+ subscription if useful);
+   live list → firestore; archive → second bucket; app account → iam.create_sa;
+   hidden password → secretmanager.create_secret; status page → cloudmonitoring.create_dashboard
+4. Usually 5–10 essential actions; do not underspecify a full setup
+5. Set project_id on every tool call
+6. secretmanager data must be ONLY the raw password (never "Secret:" labels)
+7. If they said no servers/clusters/sql, omit compute, gke, cloudsql, and Cloud Run
+
+Full-setup example (prefix dorm-lost-and-found, region us-central1, password gcp123#, create now):
+{{
+  "create_resources": true,
+  "tool_calls": [
+    {{"action": "storage.create_bucket", "params": {{"project_id": "cloud-hack-462606", "bucket_name": "dorm-lost-and-found-photos", "location": "us-central1"}}}},
+    {{"action": "storage.create_bucket", "params": {{"project_id": "cloud-hack-462606", "bucket_name": "dorm-lost-and-found-archive", "location": "us-central1"}}}},
+    {{"action": "pubsub.create_topic", "params": {{"project_id": "cloud-hack-462606", "topic_id": "dorm-lost-and-found-messages"}}}},
+    {{"action": "firestore.create_db", "params": {{"project_id": "cloud-hack-462606", "database_id": "dorm-lost-and-found-db", "location": "us-central1"}}}},
+    {{"action": "iam.create_sa", "params": {{"project_id": "cloud-hack-462606", "account_id": "dorm-lost-and-found-sa", "display_name": "Dorm Lost and Found SA"}}}},
+    {{"action": "secretmanager.create_secret", "params": {{"project_id": "cloud-hack-462606", "secret_id": "dorm-lost-and-found-secret", "data": "gcp123#"}}}},
+    {{"action": "cloudmonitoring.create_dashboard", "params": {{"project_id": "cloud-hack-462606", "dashboard_display_name": "dorm-lost-and-found-status", "region": "us-central1"}}}}
+  ]
+}}
 """
-    project_for_plan = os.getenv("GOOGLE_CLOUD_PROJECT") or "your-gcp-project-id"
-    SYSTEM = SYSTEM.replace("your-gcp-project-id", project_for_plan)
+    project_for_plan = env_project or "your-gcp-project-id"
+    combined = _merge_user_context(prompt, tool_context)
+    # Respect create_resources already set by the Orchestrator when present.
+    preset_create = None
+    if tool_context is not None and "create_resources" in tool_context.state:
+        preset_create = tool_context.state.get("create_resources")
+
     print("🚀🛠️ BUILD TOOL PLAN")
-    print("🚀🛠️ Step 1: SYSTEM prompt prepared")
+    print("📎 Combined user context:\n", combined[:500])
 
-    # Step 2: Combine SYSTEM + USER input into a prompt
-    prompt = f"{SYSTEM}\nUSER:\n{prompt}"
-    print("📨 Step 2: Final prompt sent to model:\n", prompt[:300], "...")  # Show only first 300 chars
+    def _ask_model(user_block: str, repair_note: str = "") -> str:
+        extra = f"\n\nREPAIR:\n{repair_note}" if repair_note else ""
+        model_prompt = f"{SYSTEM}\nUSER:\n{user_block}{extra}"
+        print("📨 Prompt to model (head):\n", model_prompt[:300], "...")
+        return client.models.generate_content(
+            model="gemini-3.5-flash-lite",
+            contents=model_prompt,
+        ).text
 
-    # Step 3: Send prompt to Gemini model for response
-    model = "gemini-3.5-flash-lite"
-    raw = client.models.generate_content(
-        model=model,
-        contents=prompt,
-    ).text
+    def _finalize_list(
+        parsed_calls: list, raw: str, create_resources: bool
+    ) -> Dict[str, Any]:
+        print("📋 Finalizing tool_calls list.")
+        print("🚀🛠️ TOOL CALLS", parsed_calls)
+        kept: List[Dict[str, Any]] = []
+        skipped: List[str] = []
+        project_id = project_for_plan
+        for call in parsed_calls:
+            if not isinstance(call, dict):
+                return {
+                    "error": "Tool list must be a list of dicts, not strings.",
+                    "raw": raw,
+                }
+            action = call.get("action") or ""
+            if action not in _IMPLEMENTED_ACTIONS:
+                skipped.append(action or "<missing action>")
+                continue
+            params = _canonicalize_params(
+                action,
+                dict(call.get("params"))
+                if isinstance(call.get("params"), dict)
+                else {},
+            )
+            pid = params.get("project_id")
+            if pid:
+                project_id = pid
+            if not params.get("project_id") and project_for_plan:
+                params["project_id"] = project_for_plan
+            call = dict(call)
+            call["params"] = params
+            kept.append(call)
 
-    print("🧠 Step 3: Raw model response received:\n", raw)
+        if not kept:
+            return {
+                "error": "No implemented actions in the plan.",
+                "skipped": skipped,
+                "raw": raw,
+            }
 
-    # Step 4: Clean response of extra text (e.g., 'Output:' or markdown)
-    clean = re.sub(r"^[a-z]*|$", "", raw, flags=re.IGNORECASE).strip()
-    print("🧼 Step 4: Cleaned response:\n", clean)
+        if tool_context is not None:
+            tool_context.state["needs_clarification"] = False
+            tool_context.state["clarification_questions"] = []
+            tool_context.state["planned_tool_calls"] = kept
+            tool_context.state["planned_project_id"] = project_id
+            tool_context.state["create_resources"] = bool(create_resources)
+            tool_context.state["skipped_actions"] = skipped
+        print("✅ DONE BUILD TOOL ", kept, "skipped", skipped)
+        return {
+            "tool_calls": kept,
+            "skipped_actions": skipped,
+            "create_resources": bool(create_resources),
+        }
 
-    # Step 5: Parse the cleaned string as a Python list safely
+    def _handle_parsed(parsed: Any, raw: str) -> Dict[str, Any]:
+        # Clarification dict
+        if isinstance(parsed, dict) and parsed.get("needs_clarification"):
+            questions = list(parsed.get("questions") or [])
+            if tool_context is not None:
+                tool_context.state["needs_clarification"] = True
+                tool_context.state["clarification_questions"] = questions
+                tool_context.state["planned_tool_calls"] = []
+            return {
+                "needs_clarification": True,
+                "questions": questions,
+                "message": (
+                    "Need more information before planning. "
+                    "Please answer ALL of these in one reply."
+                ),
+            }
+
+        # Plan as {"create_resources": ..., "tool_calls": [...]}
+        if isinstance(parsed, dict) and isinstance(parsed.get("tool_calls"), list):
+            create_flag = parsed.get("create_resources")
+            if preset_create is not None:
+                create_flag = preset_create
+            if create_flag is None:
+                create_flag = True
+            return _finalize_list(parsed["tool_calls"], raw, bool(create_flag))
+
+        # Legacy bare list of tool calls
+        if isinstance(parsed, list):
+            create_flag = True if preset_create is None else bool(preset_create)
+            return _finalize_list(parsed, raw, create_flag)
+
+        return {
+            "error": f"Expected plan or clarification dict, got {type(parsed).__name__}",
+            "raw": raw,
+        }
+
     try:
-        tool_calls = ast.literal_eval(clean)
-        print("✅ Step 5: Parsed tool_calls successfully:", tool_calls)
+        raw = _ask_model(combined)
+        print("🧠 Raw model response:\n", raw)
+        parsed = _parse_plan_or_questions(raw)
+        print("✅ Parsed response:", parsed)
+        result = _handle_parsed(parsed, raw)
 
-        if isinstance(tool_calls, list):
-            print("📋 Step 6: tool_calls is a valid list. Returning.")
-            print("🚀🛠️ TOOL CALLS", tool_calls)
-            print("✅ DONE BUILD TOOL ")
-            return {"tool_calls": tool_calls}
-
-        else:
-            print("⚠️ Step 6: tool_calls is NOT a list. Returning error.")
-            return {"error": f"Expected list, got {type(tool_calls).__name__}"}
-
+        # If the plan under-covers the user's goals, force one repair pass.
+        if isinstance(result, dict) and result.get("tool_calls"):
+            gaps = _goal_gaps(combined, result["tool_calls"])
+            if gaps:
+                print("🩹 Plan gaps, repairing:", gaps)
+                repair = (
+                    "Your previous plan was incomplete. It still needs: "
+                    + "; ".join(gaps)
+                    + ". Return a COMPLETE create_resources + tool_calls dict "
+                    "that covers every goal. Use the exact param keys from the "
+                    "system instructions. Previous plan was:\n"
+                    + str(result["tool_calls"])
+                )
+                raw2 = _ask_model(combined, repair_note=repair)
+                print("🧠 Repair response:\n", raw2)
+                parsed2 = _parse_plan_or_questions(raw2)
+                repaired = _handle_parsed(parsed2, raw2)
+                if isinstance(repaired, dict) and repaired.get("tool_calls"):
+                    return repaired
+        return result
     except Exception as e:
-        print("❌ Step 7: Exception while parsing tool_calls:", str(e))
-        return {"error": f"Could not parse tool list: {e}\nRaw: {raw}"}
+        print("❌ Exception while parsing tool_calls:", str(e))
+        return {
+            "error": f"Could not parse tool list: {e}\nRaw: {raw if 'raw' in locals() else ''}"
+        }
 
 
 #FINAL TOOL 

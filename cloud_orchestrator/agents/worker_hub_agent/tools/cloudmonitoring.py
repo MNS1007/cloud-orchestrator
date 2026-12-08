@@ -11,10 +11,10 @@ def _gcloud(cmd: List[str]) -> str:
 def create_dashboard(
     project_id: str,
     dashboard_display_name: str,
-    service_name: str,
+    service_name: str = "dorm-lost-and-found",
     region: str = "us-central1",
 ) -> Dict[str, str]:
-    """Create a 95-percentile latency dashboard for a Cloud Run service.
+    """Create a monitoring dashboard (latency chart for a named service).
 
     The dashboard JSON structure has been updated to align with the Google Cloud
     Monitoring API's expected format, using 'gridLayout' and 'widgets'.
@@ -46,21 +46,38 @@ def create_dashboard(
         }
     }
 
-    with tempfile.NamedTemporaryFile("w+", suffix=".json", delete=False) as tmp:
-        json.dump(dashboard_json, tmp)
-        tmp.flush()
-        try:
-            name = _gcloud([
-                "gcloud", "beta", "monitoring", "dashboards", "create",
-                f"--project={project_id}",
-                f"--config-from-file={tmp.name}",
-                "--format=value(name)"
-            ]).strip()
-            return {"status": "success", "dashboard_name": name}
-        except subprocess.CalledProcessError as e:
-            return {"status": "error", "error_message": e.output.strip()}
-        finally:
-            os.remove(tmp.name)
+    # On Windows the temp file must be closed before gcloud can read it.
+    path = None
+    try:
+        handle = tempfile.NamedTemporaryFile("w+", suffix=".json", delete=False)
+        path = handle.name
+        json.dump(dashboard_json, handle)
+        handle.flush()
+        handle.close()
+        name = _gcloud([
+            "gcloud", "monitoring", "dashboards", "create",
+            f"--project={project_id}",
+            f"--config-from-file={path}",
+            "--format=value(name)",
+        ]).strip()
+        return {
+            "status": "success",
+            "message": f"✅ Dashboard created: {name}",
+            "dashboard_name": name,
+        }
+    except subprocess.CalledProcessError as e:
+        detail = (e.output or str(e)).strip()
+        return {
+            "status": "error",
+            "error_message": detail,
+            "message": f"❌ {detail}",
+        }
+    finally:
+        if path and os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
 
 @FunctionTool
@@ -87,21 +104,28 @@ def create_alert(
         }]
     }
 
-    with tempfile.NamedTemporaryFile("w+", suffix=".json", delete=False) as tmp:
-        json.dump(policy, tmp)
-        tmp.flush()
-        try:
-            name = _gcloud([
-                "gcloud", "beta", "monitoring", "policies", "create",
-                f"--project={project_id}",
-                f"--policy-from-file={tmp.name}",
-                "--format=value(name)"
-            ]).strip()
-            return {"status": "success", "alert_policy_name": name}
-        except subprocess.CalledProcessError as e:
-            return {"status": "error", "error_message": e.output.strip()}
-        finally:
-            os.remove(tmp.name)
+    path = None
+    try:
+        handle = tempfile.NamedTemporaryFile("w+", suffix=".json", delete=False)
+        path = handle.name
+        json.dump(policy, handle)
+        handle.flush()
+        handle.close()
+        name = _gcloud([
+            "gcloud", "alpha", "monitoring", "policies", "create",
+            f"--project={project_id}",
+            f"--policy-from-file={path}",
+            "--format=value(name)",
+        ]).strip()
+        return {"status": "success", "alert_policy_name": name}
+    except subprocess.CalledProcessError as e:
+        return {"status": "error", "error_message": e.output.strip()}
+    finally:
+        if path and os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
 def get_tools():
     """Return the FunctionTools this module exports."""

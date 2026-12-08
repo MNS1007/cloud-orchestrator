@@ -1,34 +1,39 @@
 from google.adk.tools import FunctionTool
+import re
 import subprocess
+import time
 import requests
 import uuid
-from typing import Optional, List
+from typing import List
 
 @FunctionTool
 def create_firestore_db(
     project_id: str,
-    location_id: str,
-    db_name: str,
-    collection_name: Optional[str] = None,
-    document_data: Optional[list] = None
+    location_id: str = "us-central1",
+    db_name: str = "dorm-lost-and-found-db",
 ) -> dict:
     """
-    Creates Firestore database (native mode) and optionally adds documents.
+    Creates a Firestore database in native mode.
     """
     messages = []
-    inserted_docs = []
     firestore_type = "firestore-native"
-    document_data = document_data or []
 
     try:
-        subprocess.run(f"gcloud services enable firestore.googleapis.com --project={project_id}", shell=True, check=True)
+        subprocess.run(
+            f"gcloud services enable firestore.googleapis.com --project={project_id} --quiet",
+            shell=True,
+            check=True,
+            timeout=120,
+        )
         messages.append("✅ Firestore API enabled.")
 
-        subprocess.run(f"gcloud config set project {project_id}", shell=True, check=True)
-        messages.append("✅ GCP project set.")
-
-        check_cmd = f"gcloud firestore databases describe --database={db_name}"
-        check_proc = subprocess.run(check_cmd, shell=True, capture_output=True, text=True)
+        check_cmd = (
+            f"gcloud firestore databases describe --database={db_name} "
+            f"--project={project_id} --quiet"
+        )
+        check_proc = subprocess.run(
+            check_cmd, shell=True, capture_output=True, text=True, timeout=60
+        )
 
         db_exists = check_proc.returncode == 0
 
@@ -37,31 +42,50 @@ def create_firestore_db(
         else:
             create_cmd = (
                 f"gcloud firestore databases create --database={db_name} "
-                f"--location={location_id} --type={firestore_type}"
+                f"--location={location_id} --type={firestore_type} "
+                f"--project={project_id} --quiet"
             )
-            subprocess.run(create_cmd, shell=True, check=True)
-            messages.append(f"✅ Firestore DB '{db_name}' created in {location_id}.")
-
-        if collection_name and document_data:
-            data_result = _add_documents(
-                project_id,
-                db_name,
-                collection_name,
-                document_data
-            )
-            messages.append(data_result["message"])
-            inserted_docs.extend(data_result.get("inserted_documents", []))
-        else:
-            messages.append("ℹ️ No documents inserted. Provide `collection_name` and `document_data` to insert.")
+            # Recently deleted DB ids stay locked for ~100s — retry once if asked.
+            for attempt in range(2):
+                create_proc = subprocess.run(
+                    create_cmd,
+                    shell=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                )
+                if create_proc.returncode == 0:
+                    messages.append(
+                        f"✅ Firestore DB '{db_name}' created in {location_id}."
+                    )
+                    break
+                detail = (create_proc.stderr or create_proc.stdout or "").strip()
+                wait_m = re.search(r"retry in (\d+) seconds", detail, re.I)
+                if attempt == 0 and wait_m:
+                    wait_s = min(int(wait_m.group(1)) + 5, 180)
+                    messages.append(
+                        f"⏳ Database id still cooling down; waiting {wait_s}s then retrying."
+                    )
+                    time.sleep(wait_s)
+                    continue
+                raise subprocess.CalledProcessError(
+                    create_proc.returncode, create_cmd, output=detail
+                )
 
         return {
             "status": "exists" if db_exists else "created",
             "message": "\n".join(messages),
-            "inserted_documents": inserted_docs
+            "inserted_documents": [],
         }
 
+    except subprocess.TimeoutExpired:
+        return {
+            "status": "error",
+            "message": "❌ Firestore command timed out. The other steps can still run.",
+        }
     except subprocess.CalledProcessError as e:
-        return {"status": "error", "message": f"❌ Command failed: {e.stderr or str(e)}"}
+        detail = getattr(e, "output", None) or e.stderr or str(e)
+        return {"status": "error", "message": f"❌ Command failed: {detail}"}
     except Exception as ex:
         return {"status": "error", "message": f"❌ Unexpected error: {str(ex)}"}
 

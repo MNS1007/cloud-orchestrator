@@ -284,8 +284,19 @@ def check_quota(project_id: str, planned_usage: Dict[str, Dict[str, Dict[str, fl
         url = f"https://serviceusage.googleapis.com/v1beta1/projects/{project_id}/services/{service}/consumerQuotaMetrics?view=FULL"
         response = requests.get(url, headers=headers)
         if response.status_code != 200:
-            details.append(f"❌ BLOCK: Failed to fetch quota for {service}: {response.text}")
-            status_list.append("BLOCK")
+            # Missing serviceusage.quotas.get is a permission gap, not a quota limit.
+            # Do not block create for that — WARN and continue.
+            body = response.text or ""
+            if response.status_code in (401, 403) or "PERMISSION_DENIED" in body:
+                details.append(
+                    f"⚠️ WARN: Cannot read quota for {service} "
+                    f"(need serviceusage.quotas.get / Service Usage Viewer). "
+                    f"Skipping quota check for this service."
+                )
+                status_list.append("WARN")
+            else:
+                details.append(f"❌ BLOCK: Failed to fetch quota for {service}: {body}")
+                status_list.append("BLOCK")
             continue
         
         quota_data = response.json().get("metrics", [])

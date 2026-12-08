@@ -1,24 +1,43 @@
 # guard.py
 from google.adk.agents import Agent
 from .tools.check import check_budget, check_quota, fetch_budget_list, enable_service_api
+from .tools.review_plan import review_planned_tool_calls
 
-guard_agent = Agent(
-    name="guard_agent_v1",
-    model="gemini-3.5-flash-lite",
-    description="Monitors GCP budgets and quota usage for all services before resource allocation.",
-    instruction=(
-        "You are a GCP budget and quota compliance agent. Your task is to validate whether a user’s GCP infrastructure plan "
-        "complies with current budget constraints and service quotas.\n\n"
-        "- Use 'check_budget' to verify if the daily or monthly spend is within allowed limits.\n"
-        "- Use 'check_quota' to determine whether the planned usage of services in each region is within quota limits.\n"
-        "- Use 'fetch_budget_list' to retrieve all budgets under a billing account and return a dictionary of names → (limit, spent).\n"
-        "- Use 'enable_service_api' to enable any particular service API.\n\n"
-        "⚠️ IMPORTANT: When the result from 'check_quota' or 'check_budget' is BLOCK or WARN, "
-        "you must print the entire 'message' returned by the tool exactly as it is, without summarizing or rephrasing. "
-        "This includes Markdown links, all line breaks, and symbols such as ✅ ❌ ⚠️. Preserve the full formatting.\n\n"
-        "Always respond with a clear status: OK / WARN / BLOCK and then the full tool message verbatim."
-    ),
-    tools=[check_budget, check_quota, fetch_budget_list, enable_service_api],
-)
 
+def make_guard_agent() -> Agent:
+    """Fresh Guard instance."""
+    return Agent(
+        name="guard_agent_v1",
+        model="gemini-3.5-flash-lite",
+        description="Checks budget and quota for the planner's tool-call list before the Worker Hub creates anything.",
+        instruction=(
+            "You are the Guard in the Cloud Orchestrator. The Planner should already have a tool-call list.\n"
+            "Never call transfer_to_agent. Reply with OK, WARN, or BLOCK and stop.\n\n"
+            "Steps:\n"
+            "1. Call review_planned_tool_calls(). It reads the planner list from the session, "
+            "checks quota, and checks budget when BILLING_ACCOUNT_ID is set.\n"
+            "2. If the result says there is no plan or the Planner is waiting for user answers, "
+            "reply WARN and say the Worker Hub must wait — do not invent a plan.\n"
+            "3. You may also call check_budget, check_quota, fetch_budget_list, or enable_service_api "
+            "if you need more detail. Ask the user for a billing account id if budget check is needed "
+            "and BILLING_ACCOUNT_ID is not set — do not invent one.\n"
+            "4. Your final reply must start with exactly one of: OK / WARN / BLOCK.\n"
+            "5. Then print the tool message verbatim, including Markdown, line breaks, and symbols.\n\n"
+            "If status is BLOCK, say clearly that the Worker Hub must not create resources.\n"
+            "If status is OK or WARN with a real plan, say the Worker Hub may proceed."
+        ),
+        disallow_transfer_to_parent=True,
+        disallow_transfer_to_peers=True,
+        tools=[
+            review_planned_tool_calls,
+            check_budget,
+            check_quota,
+            fetch_budget_list,
+            enable_service_api,
+        ],
+    )
+
+
+guard_agent = make_guard_agent()
+root_agent = guard_agent
 print(f"✅ Agent '{guard_agent.name}' created using model gemini-3.5-flash-lite")

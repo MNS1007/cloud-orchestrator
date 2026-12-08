@@ -1,40 +1,48 @@
+import pathlib
+import sys
+
+_REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
 from google.adk.agents import Agent
-from .tools import cloudmonitoring, secret_manager      
-from .tools.cloud_sql_fix import *  
 
-cloudmonitoring_agent = Agent(
-    name="cloudmonitoring_agent",
-    model="gemini-3.5-flash-lite",
-    description="Creates dashboards and alert policies",
-    instruction="""If the user mentions dashboards or alerts, call the matching
-tool (`create_dashboard`, `create_alert`), then confirm with the resource name.""",
-    tools=[*cloudmonitoring.get_tools()],
+from cloud_orchestrator.agents.planner_agent.tools import win_cli  # noqa: F401
+from cloud_orchestrator.agents.worker_hub_agent.tools import plan_state
+from cloud_orchestrator.agents.worker_hub_agent.tools.execute_plan import (
+    execute_planned_creates,
 )
 
-secretmanager_agent = Agent(
-    name="secretmanager_agent",
-    model="gemini-3.5-flash-lite",
-    description="Manages secrets and versions",
-    instruction="""If the user asks to store a secret or add a new version,
-use `create_secret` or `add_version`. Return the Secret resource name.""",
-    tools=[*secret_manager.get_tools()],
-)
+_WORKER_INSTRUCTION = """You are the Worker Hub in the Cloud Orchestrator.
+Never call transfer_to_agent. Do not invent resources.
 
-cloud_sql_agent = Agent(
-    name = "cloud_sql_agent",
-    model = "gemini-3.5-flash-lite",
-    description= "Executes PSQL Query",
-    instruction= "Use 'run_psql_query' when the user wants to run a SQL query on a Cloud SQL instance. If it is a select query then display the output.\n",
-    tools=[run_psql_query],
-)
+Steps:
+1. Call execute_planned_creates() once.
+2. Reply with the tool's message and each step's status/detail.
+3. Stop.
 
-root_agent = Agent(
-    name="worker_hub_agent",
-    model="gemini-3.5-flash-lite",
-    global_instruction="You are the Worker-Hub for GCP operations.",
-    instruction="""Handle Cloud Monitoring or Secret-Manager requests yourself,
-or delegate to the appropriate sub-agent. After each task, ask if the user needs
-anything else.""",
-    sub_agents=[cloudmonitoring_agent, secretmanager_agent,cloud_sql_agent],
-    tools=[*cloudmonitoring.get_tools(), *secret_manager.get_tools(),run_psql_query],
-)
+WARN from the Guard is fine — still create. Only BLOCK means do not create
+(execute_planned_creates already enforces that).
+"""
+
+
+def make_worker_hub_agent() -> Agent:
+    """Fresh Worker Hub that executes the planned list in code."""
+    return Agent(
+        name="worker_hub_agent",
+        model="gemini-3.5-flash-lite",
+        global_instruction="You are the Worker Hub for Google Cloud. You create the resources the Planner listed.",
+        description="Creates the resources from the planner's tool-call list after the Guard reviews it.",
+        instruction=_WORKER_INSTRUCTION,
+        sub_agents=[],
+        tools=[
+            plan_state.get_planned_tool_calls,
+            execute_planned_creates,
+        ],
+        disallow_transfer_to_parent=True,
+        disallow_transfer_to_peers=True,
+    )
+
+
+root_agent = make_worker_hub_agent()
+print(f"✅ Worker Hub '{root_agent.name}' initialized with {len(root_agent.tools)} tools")

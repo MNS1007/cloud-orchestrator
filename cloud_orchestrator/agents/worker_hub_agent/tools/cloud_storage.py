@@ -27,10 +27,18 @@ def create_bucket(
             f"--location={location} --project={project_id}",
             shell=True,
             check=True,
+            capture_output=True,
+            text=True,
         )
         return {"message": f"✅ Bucket '{bucket_name}' created in '{location}'."}
     except subprocess.CalledProcessError as e:
-        return {"error": f"❌ Failed to create bucket: {e}"}
+        detail = (e.stderr or e.stdout or str(e)).lower()
+        if "already" in detail or "409" in detail:
+            return {
+                "message": f"✅ Bucket '{bucket_name}' already exists.",
+                "status": "exists",
+            }
+        return {"error": f"❌ Failed to create bucket: {e.stderr or e}"}
 
 @FunctionTool
 def enable_versioning(

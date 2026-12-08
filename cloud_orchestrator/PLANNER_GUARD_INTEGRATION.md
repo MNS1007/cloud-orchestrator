@@ -1,10 +1,10 @@
 # Planner-Guard Agent Integration
 
-**Last updated:** December 6, 2026
+**Last updated:** December 7, 2026
 
-The planner (`planner_agent`) writes the plan. The guard (`guard_agent`) checks quota before that plan is treated as safe to run. Both use `gemini-3.5-flash-lite`. How to start the app is in [SETUP.md](../SETUP.md). The plain-English overview is in [README.md](../README.md).
+Open the **orchestrator** app for the live chain: Planner → Guard → Worker Hub. The Guard tool that reads the planner list is `review_planned_tool_calls` in `guard_agent/tools/review_plan.py`. Both agents use `gemini-3.5-flash-lite`. How to start the app is in [SETUP.md](../SETUP.md). The plain-English overview is in [README.md](../README.md).
 
-This document describes the integration between the **Planner Agent** and **Guard Agent** to provide quota checking capabilities before infrastructure planning.
+The sections below describe an older `check_quota_before_planning` design that lived inside the planner. Prefer `review_planned_tool_calls` on the Guard in the orchestrator flow.
 
 ## Overview
 

@@ -1,8 +1,15 @@
 import subprocess
+from typing import Any, Dict
 from google.adk.tools.function_tool import FunctionTool
 
 @FunctionTool
-def launch_flex_template(project_id: str, region: str, job_name: str, template_path: str, parameters: dict) -> dict:
+def launch_flex_template(
+    project_id: str,
+    region: str,
+    job_name: str,
+    template_path: str,
+    parameters: Dict[str, Any],
+) -> dict:
     """
     Launch a Dataflow job using a Flex Template.
     - template_path: GCS path to the Flex Template spec (e.g., gs://my-bucket/templates/my-job.json)

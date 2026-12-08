@@ -1,6 +1,7 @@
 # bigquery.py
 import subprocess
 import json
+from typing import Any, Dict, List
 from google.adk.tools.function_tool import FunctionTool
 
 @FunctionTool
@@ -56,7 +57,12 @@ def create_table(project_id: str, dataset_id: str, table_id: str, schema: str) -
         }
 
 @FunctionTool
-def insert_json(project_id: str, dataset_id: str, table_id: str, rows: list) -> dict:
+def insert_json(
+    project_id: str,
+    dataset_id: str,
+    table_id: str,
+    rows: List[Dict[str, Any]],
+) -> dict:
     """
     Inserts JSON rows into the specified BigQuery table.
     
